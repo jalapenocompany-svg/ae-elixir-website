@@ -16,7 +16,7 @@ const geistMono = Geist_Mono({
 
 export const metadata: Metadata = {
   title: "AE | Elixir",
-  description: "It's not Rocket Science. It's Chemistry",
+  description: "EDUCATION • WELLNESS • OPTIMIZATION",
     icons: {
     icon: '/favicon.ico',
     apple: '/favicon.ico',
