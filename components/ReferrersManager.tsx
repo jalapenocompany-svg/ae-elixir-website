@@ -34,6 +34,21 @@ type CreditRequest = {
   referrerId: string;
   amountCents: number;
 } | { action: "return_credit"; voucherId: string } | { action: "invite"; referrerId: string };
+type CashoutAction = { action: "update_cashout_minimum"; minimumCents: number } |
+  { action: "process_cashout"; cashoutId: string; decision: "paid" | "reject"; paymentReference?: string; adminNote?: string; affiliateNote?: string };
+type Cashout = {
+  id: string;
+  referrer_id: string;
+  amount_cents: number;
+  status: "pending" | "paid" | "rejected" | "cancelled";
+  payout_method: "zelle" | "paypal" | "cash_app" | "cash" | "other";
+  payout_details: string | null;
+  payment_reference: string | null;
+  admin_note: string | null;
+  affiliate_note: string | null;
+  created_at: string;
+  processed_at: string | null;
+};
 type CreditVoucher = {
   id: string;
   referrerId: string;
@@ -114,7 +129,7 @@ function Icon({ name }: { name: keyof typeof paths }) {
   return <svg aria-hidden="true" className="block h-4 w-4 shrink-0" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><path d={paths[name]} /></svg>;
 }
 
-async function request(method: string, profile?: typeof empty | CreditRequest, id?: string, signal?: AbortSignal) {
+async function request(method: string, profile?: typeof empty | CreditRequest | CashoutAction, id?: string, signal?: AbortSignal) {
   const response = await fetch("/api/admin/referrers" + (id ? "?id=" + encodeURIComponent(id) : ""), {
     method,
     headers: { "Content-Type": "application/json" },
@@ -137,11 +152,15 @@ async function request(method: string, profile?: typeof empty | CreditRequest, i
 }
 
 export default function ReferrersManager() {
-  const [section, setSection] = useState<"referrers" | "report">("referrers");
+  const [section, setSection] = useState<"referrers" | "cashouts" | "report">("referrers");
   const [profiles, setProfiles] = useState<Profile[] | null>(null);
   const [sales, setSales] = useState<ReferralSales | null>(null);
   const [report, setReport] = useState<ProfileSales[] | null>(null);
   const [credits, setCredits] = useState<ReferralCredits | null>(null);
+  const [cashouts, setCashouts] = useState<Cashout[]>([]);
+  const [minimumCents, setMinimumCents] = useState(10000);
+  const [minimumDraft, setMinimumDraft] = useState("100.00");
+  const [cashoutDraft, setCashoutDraft] = useState({ id: "", paymentReference: "", adminNote: "", affiliateNote: "" });
   const [draft, setDraft] = useState(empty);
   const [voucherDraft, setVoucherDraft] = useState({ referrerId: "", amount: "", requestId: "" });
   const [editing, setEditing] = useState(false);
@@ -159,6 +178,9 @@ export default function ReferrersManager() {
         setSales(data.overview);
         setCredits(data.credits);
         setReport(data.report ?? null);
+        setCashouts(data.cashouts ?? []);
+        setMinimumCents(Number(data.cashoutSettings?.minimum_cents ?? 10000));
+        setMinimumDraft((Number(data.cashoutSettings?.minimum_cents ?? 10000) / 100).toFixed(2));
       })
       .catch((error) => {
         if (!controller.signal.aborted) setNotice(error instanceof Error ? error.message : "Could not load referrers.");
@@ -250,6 +272,9 @@ export default function ReferrersManager() {
         setSales(data.overview);
         setCredits(data.credits);
         setReport(data.report ?? null);
+        setCashouts(data.cashouts ?? []);
+        setMinimumCents(Number(data.cashoutSettings?.minimum_cents ?? minimumCents));
+        setMinimumDraft((Number(data.cashoutSettings?.minimum_cents ?? minimumCents) / 100).toFixed(2));
       } catch {
         setNotice("Credit returned. Reopen Referrals to refresh the balance.");
       }
@@ -272,19 +297,144 @@ export default function ReferrersManager() {
         setSales(data.overview);
         setCredits(data.credits);
         setReport(data.report ?? null);
+        setCashouts(data.cashouts ?? []);
+        setMinimumCents(Number(data.cashoutSettings?.minimum_cents ?? minimumCents));
+        setMinimumDraft((Number(data.cashoutSettings?.minimum_cents ?? minimumCents) / 100).toFixed(2));
       } catch {
         setNotice("Code " + result.voucher.promo_code + " created. Reopen Referrals to refresh the balance.");
       }
     });
   }
 
+  function saveCashoutMinimum(event: FormEvent) {
+    event.preventDefault();
+    void perform(async () => {
+      const amountCents = Math.round(Number(minimumDraft) * 100);
+      const result = await request("POST", { action: "update_cashout_minimum", minimumCents: amountCents });
+      const saved = Number(result.cashoutSettings.minimum_cents);
+      setMinimumCents(saved);
+      setMinimumDraft((saved / 100).toFixed(2));
+      setNotice("Global cash-out minimum updated. Existing requests were not changed.");
+    });
+  }
+
+  function processCashout(event: FormEvent, payout: Cashout, decision: "paid" | "reject") {
+    event.preventDefault();
+    void perform(async () => {
+      await request("POST", {
+        action: "process_cashout", cashoutId: payout.id, decision,
+        paymentReference: cashoutDraft.paymentReference,
+        adminNote: cashoutDraft.adminNote,
+        affiliateNote: cashoutDraft.affiliateNote,
+      });
+      const data = await request("GET");
+      setProfiles(data.profiles);
+      setSales(data.overview);
+      setCredits(data.credits);
+      setReport(data.report ?? null);
+      setCashouts(data.cashouts ?? []);
+      setMinimumCents(Number(data.cashoutSettings?.minimum_cents ?? minimumCents));
+      setMinimumDraft((Number(data.cashoutSettings?.minimum_cents ?? minimumCents) / 100).toFixed(2));
+      setCashoutDraft({ id: "", paymentReference: "", adminNote: "", affiliateNote: "" });
+      setNotice(decision === "paid" ? "Cash-out marked paid and recorded." : "Cash-out declined; the balance is available again.");
+    });
+  }
+
   const linkedLogin = !!profiles?.find((profile) => profile.id === draft.id)?.user_id;
 
-  const navigation = <div className="mb-5 flex gap-2 rounded-[24px] border border-[#E6E0D8] bg-white p-2 shadow-sm" aria-label="Referral section">
-    {(["referrers","report"] as const).map(value => <button key={value} type="button" onClick={() => setSection(value)} aria-pressed={section === value}
-      className={"min-h-11 flex-1 rounded-full px-4 py-2 text-sm font-semibold transition " + (section === value ? "bg-[#A79B8E] text-white shadow-sm" : "text-[#6F655C] hover:bg-[#F6F3EF]")}>{value === "referrers" ? "Overview & referrers" : "Reports"}</button>)}
+  const navigation = <div className="mb-5 flex flex-wrap gap-2 rounded-[24px] border border-[#E6E0D8] bg-white p-2 shadow-sm" aria-label="Referral section">
+    {(["referrers","cashouts","report"] as const).map(value => <button key={value} type="button" onClick={() => setSection(value)} aria-pressed={section === value}
+      className={"min-h-11 flex-1 rounded-full px-4 py-2 text-sm font-semibold transition " + (section === value ? "bg-[#A79B8E] text-white shadow-sm" : "text-[#6F655C] hover:bg-[#F6F3EF]")}>{value === "referrers" ? "Overview & referrers" : value === "cashouts" ? "Cash-outs" : "Reports"}</button>)}
   </div>;
   if (section === "report") return <section className="text-[#5F554C]">{navigation}<ReferralReport profiles={profiles ?? []} /></section>;
+  if (section === "cashouts") {
+    const pending = cashouts.filter((item) => item.status === "pending");
+    const paidCents = cashouts.filter((item) => item.status === "paid").reduce((sum, item) => sum + Number(item.amount_cents), 0);
+    const pendingCents = pending.reduce((sum, item) => sum + Number(item.amount_cents), 0);
+    const methodLabel = (method: Cashout["payout_method"]) => ({ zelle: "Zelle", paypal: "PayPal", cash_app: "Cash App", cash: "Cash", other: "Other" }[method]);
+    return <section className="space-y-5 text-[#5F554C]">
+      {navigation}
+      {notice && <p role="status" className="rounded-2xl border border-[#E6E0D8] bg-[#F3EEE8] px-4 py-3 text-sm leading-6">{notice}</p>}
+      <div>
+        <h2 className="text-2xl font-bold tracking-tight">Affiliate cash-outs</h2>
+        <p className="mt-1 text-sm text-[#7F756B]">Review requests, send payouts manually, and record how each payment was completed.</p>
+      </div>
+      <dl className="grid grid-cols-2 gap-3 lg:grid-cols-3">
+        {[{ label: "Pending requests", value: pending.length.toLocaleString("en-US"), note: currency.format(pendingCents / 100) + " reserved" },
+          { label: "Paid out", value: currency.format(paidCents / 100), note: "From the latest 250 requests" },
+          { label: "Current minimum", value: currency.format(minimumCents / 100), note: "Applies to new requests" }].map((item) =>
+          <div key={item.label} className="rounded-[24px] border border-[#E6E0D8] bg-white p-4 shadow-sm sm:p-5">
+            <dt className="text-sm font-semibold text-[#6F655C]">{item.label}</dt><dd className="mt-2 break-words text-2xl font-bold">{item.value}</dd>
+            <dd className="mt-1 text-xs text-[#7F756B]">{item.note}</dd>
+          </div>)}
+      </dl>
+      <form onSubmit={saveCashoutMinimum} className="grid gap-4 rounded-[24px] border border-[#E6E0D8] bg-white p-5 shadow-sm sm:grid-cols-[minmax(0,1fr)_auto] sm:items-end sm:p-6">
+        <label className="grid gap-2 text-sm font-semibold">Global minimum cash-out ($)
+          <input type="number" required min="1.00" max="9999999.99" step="0.01" inputMode="decimal" className={input}
+            value={minimumDraft} disabled={busy} onChange={(event) => setMinimumDraft(event.target.value)} />
+          <span className="text-xs font-normal text-[#7F756B]">The default is $100.00. A change affects future requests only.</span>
+        </label>
+        <button className={primary} disabled={busy || Math.round(Number(minimumDraft) * 100) === minimumCents}>{busy ? "Saving…" : "Save minimum"}</button>
+      </form>
+      <section className="overflow-hidden rounded-[24px] border border-[#E6E0D8] bg-white shadow-sm">
+        <div className="border-b border-[#E6E0D8] px-5 py-4 sm:px-6"><h3 className="text-lg font-bold">Payout history</h3>
+          <p className="mt-1 text-sm text-[#7F756B]">Showing the latest {cashouts.length} requests.</p></div>
+        {cashouts.length === 0 ? <p className="p-6 text-sm text-[#7F756B]">No cash-out requests yet.</p> :
+          <ul className="divide-y divide-[#E6E0D8]">
+            {cashouts.map((payout) => {
+              const profile = profiles?.find((item) => item.id === payout.referrer_id);
+              const pendingForm = cashoutDraft.id === payout.id;
+              return <li key={payout.id} className="space-y-4 p-5 sm:p-6">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div className="min-w-0"><h4 className="break-words font-bold">{profile?.display_name ?? "Affiliate"}</h4>
+                    <p className="break-all text-xs text-[#7F756B]">{profile?.email ?? ""}</p>
+                    <p className="mt-2 text-xs text-[#7F756B]">Requested {new Date(payout.created_at).toLocaleString("en-US", { dateStyle: "medium", timeStyle: "short", timeZone: "America/New_York" })}</p>
+                  </div>
+                  <div className="text-right"><p className="text-xl font-bold">{currency.format(Number(payout.amount_cents) / 100)}</p>
+                    <span className={"mt-1 inline-flex rounded-full px-3 py-1 text-xs font-semibold " + (payout.status === "paid" ? "bg-[#EDF3EE] text-[#48634E]" : payout.status === "pending" ? "bg-[#FFF4DE] text-[#846321]" : "bg-[#F1EEEA] text-[#7F756B]")}>{payout.status[0].toUpperCase() + payout.status.slice(1)}</span></div>
+                </div>
+                <div className="grid gap-3 rounded-2xl bg-[#FBFAF8] p-4 text-sm sm:grid-cols-2">
+                  <p><span className="text-[#7F756B]">Method at request: </span><b>{methodLabel(payout.payout_method)}</b></p>
+                  <p className="min-w-0 break-words"><span className="text-[#7F756B]">Payment details: </span>{payout.payout_details || "No additional details"}</p>
+                  {payout.payment_reference && <p className="min-w-0 break-words sm:col-span-2"><span className="text-[#7F756B]">Transaction ID / payment note: </span>{payout.payment_reference}</p>}
+                  {payout.affiliate_note && <p className="min-w-0 break-words sm:col-span-2"><span className="text-[#7F756B]">Note to affiliate: </span>{payout.affiliate_note}</p>}
+                  {payout.admin_note && <p className="min-w-0 break-words sm:col-span-2"><span className="text-[#7F756B]">Admin note: </span>{payout.admin_note}</p>}
+                </div>
+                {payout.status === "pending" && !pendingForm && <button type="button" className={button}
+                  onClick={() => setCashoutDraft({ id: payout.id, paymentReference: "", adminNote: "", affiliateNote: "" })}>Process request</button>}
+                {payout.status === "pending" && pendingForm && <div className="grid gap-4 rounded-2xl border border-[#E6E0D8] bg-[#FBFAF8] p-4 lg:grid-cols-2">
+                  <form onSubmit={(event) => processCashout(event, payout, "paid")} className="space-y-3">
+                    <h5 className="font-semibold">Record payout</h5>
+                    <label className="grid gap-2 text-sm font-semibold">Transaction ID or note describing payment <span className="text-[#A75C50]">Required</span>
+                      <input required maxLength={200} className={input} value={cashoutDraft.paymentReference} disabled={busy}
+                        onChange={(event) => setCashoutDraft({ ...cashoutDraft, paymentReference: event.target.value })} />
+                    </label>
+                    <label className="grid gap-2 text-sm font-semibold">Private admin note (optional)
+                      <textarea maxLength={1000} rows={2} className={input} value={cashoutDraft.adminNote} disabled={busy}
+                        onChange={(event) => setCashoutDraft({ ...cashoutDraft, adminNote: event.target.value })} />
+                    </label>
+                    <button className={primary} disabled={busy}>{busy ? "Saving…" : "Mark as paid"}</button>
+                  </form>
+                  <form onSubmit={(event) => processCashout(event, payout, "reject")} className="space-y-3">
+                    <h5 className="font-semibold">Decline and release balance</h5>
+                    <label className="grid gap-2 text-sm font-semibold">Reason shown to affiliate <span className="text-[#A75C50]">Required</span>
+                      <textarea required maxLength={500} rows={3} className={input} value={cashoutDraft.affiliateNote} disabled={busy}
+                        onChange={(event) => setCashoutDraft({ ...cashoutDraft, affiliateNote: event.target.value })} />
+                    </label>
+                    <label className="grid gap-2 text-sm font-semibold">Private admin note (optional)
+                      <textarea maxLength={1000} rows={2} className={input} value={cashoutDraft.adminNote} disabled={busy}
+                        onChange={(event) => setCashoutDraft({ ...cashoutDraft, adminNote: event.target.value })} />
+                    </label>
+                    <div className="flex flex-wrap gap-2"><button className={button} disabled={busy}>Decline request</button>
+                      <button type="button" className={button} disabled={busy} onClick={() => setCashoutDraft({ id: "", paymentReference: "", adminNote: "", affiliateNote: "" })}>Cancel</button></div>
+                  </form>
+                </div>}
+              </li>;
+            })}
+          </ul>}
+      </section>
+    </section>;
+  }
   return (
     <section className="space-y-5 text-[#5F554C]">
       {navigation}
