@@ -16,7 +16,7 @@ const geistMono = Geist_Mono({
 
 export const metadata: Metadata = {
   title: "AE | Elixir",
-  description: "EDUCATION • WELLNESS • OPTIMIZATION",
+  description: "AE Elixir offers research peptides and related laboratory products for qualified research use. Explore our catalog, product information, and research resources.",
     icons: {
     icon: '/favicon.ico',
     apple: '/favicon.ico',
