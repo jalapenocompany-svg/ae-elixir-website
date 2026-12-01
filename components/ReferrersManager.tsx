@@ -368,13 +368,13 @@ export default function ReferrersManager() {
             <dd className="mt-1 text-xs text-[#7F756B]">{item.note}</dd>
           </div>)}
       </dl>
-      <form onSubmit={saveCashoutMinimum} className="grid gap-4 rounded-[24px] border border-[#E6E0D8] bg-white p-5 shadow-sm sm:grid-cols-[minmax(0,1fr)_auto] sm:items-end sm:p-6">
+      <form onSubmit={saveCashoutMinimum} className="grid gap-3 rounded-[24px] border border-[#E6E0D8] bg-white p-5 shadow-sm sm:grid-cols-[minmax(0,1fr)_auto] sm:items-end sm:gap-x-4 sm:gap-y-2 sm:p-6">
         <label className="grid gap-2 text-sm font-semibold">Global minimum cash-out ($)
           <input type="number" required min="1.00" max="9999999.99" step="0.01" inputMode="decimal" className={input}
             value={minimumDraft} disabled={busy} onChange={(event) => setMinimumDraft(event.target.value)} />
-          <span className="text-xs font-normal text-[#7F756B]">The default is $100.00. A change affects future requests only.</span>
         </label>
-        <button className={primary} disabled={busy || Math.round(Number(minimumDraft) * 100) === minimumCents}>{busy ? "Saving…" : "Save minimum"}</button>
+        <p className="text-xs text-[#7F756B] sm:col-span-2">The default is $100.00. A change affects future requests only.</p>
+        <button className={primary + " sm:col-start-2 sm:row-start-1"} disabled={busy || Math.round(Number(minimumDraft) * 100) === minimumCents}>{busy ? "Saving…" : "Save minimum"}</button>
       </form>
       <section className="overflow-hidden rounded-[24px] border border-[#E6E0D8] bg-white shadow-sm">
         <div className="border-b border-[#E6E0D8] px-5 py-4 sm:px-6"><h3 className="text-lg font-bold">Payout history</h3>
