@@ -11,11 +11,22 @@ export async function GET(request: Request) {
   try { filters = parseReportQuery(new URL(request.url).searchParams); }
   catch (error) { return adsReply({ error: error instanceof Error ? error.message : "Invalid filters." }, 400); }
   try {
-    const { data, error } = await adsDatabase().rpc("referral_detailed_report", filters);
+    const rpc = filters.p_view === "payouts"
+      ? adsDatabase().rpc("referral_payout_report", {
+        p_start: filters.p_start, p_end: filters.p_end, p_referrer: filters.p_referrer,
+        p_type: filters.p_type, p_status: filters.p_status, p_page: filters.p_page, p_export: filters.p_export,
+      })
+      : adsDatabase().rpc("referral_detailed_report", {
+        p_start: filters.p_start, p_end: filters.p_end, p_referrer: filters.p_referrer,
+        p_status: filters.p_status, p_view: filters.p_view, p_page: filters.p_page, p_export: filters.p_export,
+      });
+    const { data, error } = await rpc;
     if (error) {
       if (error.code === "P0001") return adsReply({ error: error.message }, 400);
       if (error.code === "PGRST202" || error.code === "42883")
-        return adsReply({ error: "The detailed report needs SQL migration 010. Existing referral features are still available." }, 503);
+        return adsReply({ error: filters.p_view === "payouts"
+          ? "Payout reporting needs SQL migration 011. Existing referral features are still available."
+          : "The detailed report needs SQL migration 010. Existing referral features are still available." }, 503);
       throw error;
     }
     const report = data as DetailedReport;
