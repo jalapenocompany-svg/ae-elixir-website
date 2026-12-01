@@ -7,14 +7,22 @@ import ReferralSalesGraph from "@/components/ReferralSalesChart";
 import { referrerAuth } from "@/lib/referrer-auth-client";
 
 type PortalData = {
-  profile: { name: string; email: string; code: string; rewardType: "none" | "percent" | "fixed"; rewardValue: number; minimumOrderCents: number };
+  profile: { name: string; email: string; code: string; rewardType: "none" | "percent" | "fixed"; rewardValue: number; minimumOrderCents: number; payoutMethod: PayoutMethod | null; payoutDetails: string | null };
   sales: { pendingOrders?: number; paidOrders: number; total: number; months: { month: string; total: number }[] };
-  credits: { earnedCents: number; availableCents: number; reservedCents: number; usedCents: number };
+  credits: { earnedCents: number; availableCents: number; reservedCents: number; usedCents: number; cashoutPendingCents: number; cashoutPaidCents: number };
+  cashoutMinimumCents: number;
+  cashouts: Cashout[];
   vouchers: { id: string; code: string; amountCents: number; status: "issued" | "spent" | "released"; paid: boolean; createdAt: string }[];
   recentSales: { id: string; createdAt: string; total: number; creditCents: number }[];
 };
+type PayoutMethod = "zelle" | "paypal" | "cash_app" | "cash" | "other";
+type Cashout = { id: string; amountCents: number; status: "pending" | "paid" | "rejected" | "cancelled"; method: PayoutMethod; details: string | null; paymentReference: string | null; affiliateNote: string | null; createdAt: string; processedAt: string | null };
 type Action = { action: "issue_credit"; requestId: string; amountCents: number }
-  | { action: "return_credit"; voucherId: string };
+  | { action: "return_credit"; voucherId: string }
+  | { action: "save_payout_method"; method: PayoutMethod; details: string }
+  | { action: "request_cashout"; requestId: string; amountCents: number }
+  | { action: "cancel_cashout"; cashoutId: string };
+type PortalActionResult = { voucher?: { promo_code: string }; cashout?: unknown; payoutMethod?: unknown };
 type AuthMode = "sign_in" | "reset" | "password";
 type InvitationToken = { hash: string; type: "invite" | "recovery" };
 
@@ -25,9 +33,9 @@ const buttonBase = "inline-flex min-h-11 items-center justify-center gap-2 round
 const button = buttonBase + " border border-[#D8D1C8] bg-white text-[#5F554C] hover:bg-[#F6F3EF]";
 const primary = buttonBase + " border border-[#A79B8E] bg-[#A79B8E] text-white hover:bg-[#958879]";
 
-async function portalRequest(action: Action, signal?: AbortSignal): Promise<{ voucher: { promo_code: string } }>;
+async function portalRequest(action: Action, signal?: AbortSignal): Promise<PortalActionResult>;
 async function portalRequest(action?: undefined, signal?: AbortSignal): Promise<PortalData>;
-async function portalRequest(action?: Action, signal?: AbortSignal): Promise<PortalData | { voucher: { promo_code: string } }> {
+async function portalRequest(action?: Action, signal?: AbortSignal): Promise<PortalData | PortalActionResult> {
   const { data, error } = await referrerAuth.auth.getSession();
   if (error || !data.session) throw new Error("Sign in to your referral account.");
   const response = await fetch("/api/referrer-portal", {
@@ -57,6 +65,10 @@ export default function ReferrerPortal() {
   const [loadError, setLoadError] = useState("");
   const [amount, setAmount] = useState("");
   const [requestId, setRequestId] = useState("");
+  const [payoutMethod, setPayoutMethod] = useState<PayoutMethod | "">("");
+  const [payoutDetails, setPayoutDetails] = useState("");
+  const [cashoutAmount, setCashoutAmount] = useState("");
+  const [cashoutRequestId, setCashoutRequestId] = useState("");
   const activeUser = useRef<string | undefined>(undefined);
 
   useEffect(() => {
@@ -114,7 +126,13 @@ export default function ReferrerPortal() {
     setLoading(true);
     setLoadError("");
     portalRequest(undefined, controller.signal)
-      .then((result) => { if (!controller.signal.aborted) setData(result); })
+      .then((result) => {
+        if (!controller.signal.aborted) {
+          setData(result);
+          setPayoutMethod(result.profile.payoutMethod ?? "");
+          setPayoutDetails(result.profile.payoutDetails ?? "");
+        }
+      })
       .catch((error) => {
         if (!controller.signal.aborted) {
           setData(null);
@@ -129,7 +147,10 @@ export default function ReferrerPortal() {
     setLoading(true);
     setLoadError("");
     try {
-      setData(await portalRequest());
+      const result = await portalRequest();
+      setData(result);
+      setPayoutMethod(result.profile.payoutMethod ?? "");
+      setPayoutDetails(result.profile.payoutDetails ?? "");
     } catch (error) {
       setData(null);
       setLoadError(error instanceof Error ? error.message : "Could not refresh your account.");
@@ -199,11 +220,16 @@ export default function ReferrerPortal() {
     try {
       const result = await portalRequest(action);
       setNotice(action.action === "issue_credit"
-        ? "Created discount code " + result.voucher.promo_code + "."
+        ? "Created discount code " + result.voucher?.promo_code + "."
         : "Unused code canceled and credit returned.");
       setAmount("");
       setRequestId("");
-      try { setData(await portalRequest()); }
+      try {
+        const refreshed = await portalRequest();
+        setData(refreshed);
+        setPayoutMethod(refreshed.profile.payoutMethod ?? "");
+        setPayoutDetails(refreshed.profile.payoutDetails ?? "");
+      }
       catch { setNotice("Credit updated. Refresh your dashboard to view the latest balance and codes."); }
     } catch (error) {
       setNotice(error instanceof Error ? error.message : "Could not update your credit.");
@@ -215,6 +241,43 @@ export default function ReferrerPortal() {
   function createCode(event: FormEvent) {
     event.preventDefault();
     void changeCredit({ action: "issue_credit", requestId, amountCents: Math.round(Number(amount) * 100) });
+  }
+
+  async function changePayout(action: Action, successMessage: string) {
+    setBusy(true);
+    setNotice("");
+    try {
+      await portalRequest(action);
+      setNotice(successMessage);
+      setCashoutAmount("");
+      setCashoutRequestId("");
+      const refreshed = await portalRequest();
+      setData(refreshed);
+      setPayoutMethod(refreshed.profile.payoutMethod ?? "");
+      setPayoutDetails(refreshed.profile.payoutDetails ?? "");
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : "Could not update your payout preferences.");
+      try {
+        const refreshed = await portalRequest();
+        setData(refreshed);
+        setPayoutMethod(refreshed.profile.payoutMethod ?? "");
+        setPayoutDetails(refreshed.profile.payoutDetails ?? "");
+      } catch { /* Keep the existing screen and let the user refresh if needed. */ }
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function savePayoutMethod(event: FormEvent) {
+    event.preventDefault();
+    if (!payoutMethod) { setNotice("Choose a preferred payout method."); return; }
+    void changePayout({ action: "save_payout_method", method: payoutMethod, details: payoutDetails }, "Payout method saved.");
+  }
+
+  function requestCashout(event: FormEvent) {
+    event.preventDefault();
+    if (!cashoutRequestId || !data) return;
+    void changePayout({ action: "request_cashout", requestId: cashoutRequestId, amountCents: Math.round(Number(cashoutAmount) * 100) }, "Cash-out request submitted. It will remain pending until the admin sends and records payment.");
   }
 
   const signedIn = !!session;
@@ -288,13 +351,14 @@ export default function ReferrerPortal() {
           </section>
         ) : (
           <div className="space-y-5">
-            <dl className="grid grid-cols-2 gap-3 lg:grid-cols-5">
+            <dl className="grid grid-cols-2 gap-3 lg:grid-cols-6">
               {[
                 ["Paid orders", data.sales.paidOrders.toLocaleString("en-US")],
                 ["Pending orders", data.sales.pendingOrders?.toLocaleString("en-US") ?? "—"],
                 ["Referral sales", currency.format(data.sales.total)],
                 ["Credit earned", currency.format(data.credits.earnedCents / 100)],
                 ["Credit used", currency.format(data.credits.usedCents / 100)],
+                ["Cash-outs paid", currency.format(data.credits.cashoutPaidCents / 100)],
               ].map(([label, value]) => (
                 <div key={label} className={card + " min-w-0 last:col-span-2 lg:last:col-span-1"}>
                   <dt className="text-xs font-semibold text-[#7F756B]">{label}</dt>
@@ -326,9 +390,10 @@ export default function ReferrerPortal() {
 
             <section className={card + " grid gap-5 md:grid-cols-2"}>
               <div className="rounded-2xl border border-[#DDE6DD] bg-[#F1F5F0] p-5">
-                <h2 className="text-sm font-semibold text-[#58705B]">Available credit</h2>
+                <h2 className="text-sm font-semibold text-[#58705B]">Available balance</h2>
                 <p className="mt-2 break-words text-3xl font-bold tracking-tight text-[#38513D]">{currency.format(data.credits.availableCents / 100)}</p>
-                <p className="mt-4 text-xs leading-5 text-[#58705B]">Reserved in codes and pending orders · {currency.format(data.credits.reservedCents / 100)}</p>
+                <p className="mt-4 text-xs leading-5 text-[#58705B]">Reserved in credit codes · {currency.format(data.credits.reservedCents / 100)}</p>
+                <p className="mt-1 text-xs leading-5 text-[#58705B]">Pending cash-outs · {currency.format(data.credits.cashoutPendingCents / 100)}</p>
               </div>
               <form onSubmit={createCode} className="space-y-3">
                 <h2 className="text-lg font-bold">Create a discount code</h2>
@@ -340,6 +405,63 @@ export default function ReferrerPortal() {
                 <p className="text-xs leading-5 text-[#7F756B]">One use. Minimum merchandise subtotal equals the code amount.</p>
                 <button className={primary} disabled={busy || data.credits.availableCents < 1 || !requestId}>{busy ? "Please wait…" : "Create code"}</button>
               </form>
+            </section>
+
+            <section className={card + " grid gap-5 lg:grid-cols-2"}>
+              <form onSubmit={savePayoutMethod} className="space-y-3">
+                <div><h2 className="text-lg font-bold">Preferred payout method</h2>
+                  <p className="mt-1 text-xs leading-5 text-[#7F756B]">The admin can see this information to send a manual payout. Enter a payment handle, email, phone, or instructions only. Never enter a password, bank login, card number, or verification code.</p></div>
+                <label className="grid gap-2 text-sm font-semibold">Method
+                  <select className={input} value={payoutMethod} disabled={busy} onChange={(event) => setPayoutMethod(event.target.value as PayoutMethod | "")}>
+                    <option value="">Select a method</option><option value="zelle">Zelle</option><option value="paypal">PayPal</option>
+                    <option value="cash_app">Cash App</option><option value="cash">Cash</option><option value="other">Other</option>
+                  </select>
+                </label>
+                {payoutMethod && payoutMethod !== "cash" && <label className="grid gap-2 text-sm font-semibold">Payment handle or instructions
+                  <input required maxLength={160} autoComplete="off" className={input} value={payoutDetails} disabled={busy}
+                    placeholder={payoutMethod === "zelle" ? "Email or phone used for Zelle" : payoutMethod === "paypal" ? "PayPal email or username" : payoutMethod === "cash_app" ? "$Cashtag or other payment handle" : "How should the admin send payment?"}
+                    onChange={(event) => setPayoutDetails(event.target.value)} />
+                </label>}
+                <button className={button} disabled={busy || !payoutMethod}>{busy ? "Saving…" : "Save payout method"}</button>
+              </form>
+              <form onSubmit={requestCashout} className="space-y-3 rounded-2xl border border-[#E6E0D8] bg-[#FBFAF8] p-4 sm:p-5">
+                <h2 className="text-lg font-bold">Request a cash-out</h2>
+                <p className="text-sm leading-6 text-[#6F655C]">Current minimum: <b>{currency.format(data.cashoutMinimumCents / 100)}</b>. Your credit codes and cash-outs use the same available balance.</p>
+                <label className="grid gap-2 text-sm font-semibold">Amount ($)
+                  <input type="number" required min={(data.cashoutMinimumCents / 100).toFixed(2)} max={Math.max(0, data.credits.availableCents) / 100}
+                    step="0.01" inputMode="decimal" className={input} value={cashoutAmount}
+                    disabled={busy || data.credits.availableCents < data.cashoutMinimumCents || data.cashouts.some((item) => item.status === "pending") || !data.profile.payoutMethod}
+                    onChange={(event) => { setCashoutAmount(event.target.value); setCashoutRequestId(crypto.randomUUID()); }} />
+                </label>
+                <p className="text-xs leading-5 text-[#7F756B]">Requests are sent manually. The admin will update the request after payment is sent. One pending request is allowed at a time.</p>
+                {(payoutMethod !== (data.profile.payoutMethod ?? "") || payoutDetails !== (data.profile.payoutDetails ?? "")) &&
+                  <p className="text-xs font-semibold text-[#846321]">Save your payout method before requesting a cash-out.</p>}
+                <button className={primary} disabled={busy || !cashoutRequestId || !data.profile.payoutMethod ||
+                  payoutMethod !== (data.profile.payoutMethod ?? "") || payoutDetails !== (data.profile.payoutDetails ?? "") ||
+                  data.credits.availableCents < data.cashoutMinimumCents || data.cashouts.some((item) => item.status === "pending")}>
+                  {busy ? "Please wait…" : data.cashouts.some((item) => item.status === "pending") ? "Cash-out pending" : "Request cash-out"}
+                </button>
+              </form>
+            </section>
+
+            <section className={card}>
+              <h2 className="text-lg font-bold">Cash-out history</h2>
+              {data.cashouts.length === 0 ? <p className="mt-3 text-sm text-[#7F756B]">Your cash-out requests and payment records will appear here.</p> : (
+                <ul className="mt-3 divide-y divide-[#E6E0D8]">
+                  {data.cashouts.map((payout) => <li key={payout.id} className="flex flex-wrap items-start justify-between gap-3 py-4">
+                    <div className="min-w-0"><div className="flex flex-wrap items-center gap-2"><p className="font-semibold">{currency.format(payout.amountCents / 100)}</p>
+                      <span className="rounded-full bg-[#F0ECE6] px-3 py-1 text-xs font-semibold">{payout.status === "pending" ? "Pending" : payout.status === "paid" ? "Paid" : payout.status === "rejected" ? "Declined" : "Cancelled"}</span></div>
+                      <p className="mt-1 text-xs text-[#7F756B]">{new Date(payout.createdAt).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric", timeZone: "America/New_York" })} · {payout.method.replace("_", " ")}</p>
+                      {payout.paymentReference && <p className="mt-2 break-words text-xs text-[#6F655C]">Payment record: {payout.paymentReference}</p>}
+                      {payout.affiliateNote && <p className="mt-1 break-words text-xs text-[#6F655C]">Admin update: {payout.affiliateNote}</p>}
+                    </div>
+                    {payout.status === "pending" && <button type="button" className={button} disabled={busy} onClick={() => {
+                      if (window.confirm("Cancel this pending cash-out request? The amount will be available to use again."))
+                        void changePayout({ action: "cancel_cashout", cashoutId: payout.id }, "Pending cash-out cancelled. The balance is available again.");
+                    }}>Cancel request</button>}
+                  </li>)}
+                </ul>
+              )}
             </section>
 
             <section className={card}>

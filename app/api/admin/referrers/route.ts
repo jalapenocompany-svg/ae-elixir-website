@@ -19,14 +19,20 @@ export async function GET(request: Request) {
   if (denied) return denied;
   try {
     const db = adsDatabase();
-    const [profiles, overview, credits, report] = await Promise.all([
+    const [profiles, overview, credits, report, cashoutSettings, cashouts] = await Promise.all([
       db.from("referrer_profiles").select(columns).order("display_name"),
       db.rpc("referral_sales_overview"),
       db.rpc("referral_credit_overview"),
       db.rpc("referrer_admin_sales"),
+      db.from("referral_cashout_settings").select("minimum_cents").eq("id", true).single(),
+      db.from("referral_cashout_requests")
+        .select("id, referrer_id, amount_cents, status, payout_method, payout_details, payment_reference, admin_note, affiliate_note, created_at, processed_at")
+        .order("created_at", { ascending: false }).limit(250),
     ]);
-    if (profiles.error) throw profiles.error;
-    return adsReply({ profiles: profiles.data, overview: overview.error ? null : overview.data, credits: credits.error ? null : credits.data, report: report.error ? null : report.data });
+    if (profiles.error || cashoutSettings.error || cashouts.error) throw profiles.error || cashoutSettings.error || cashouts.error;
+    return adsReply({ profiles: profiles.data, overview: overview.error ? null : overview.data,
+      credits: credits.error ? null : credits.data, report: report.error ? null : report.data,
+      cashoutSettings: cashoutSettings.data, cashouts: cashouts.data });
   } catch {
     return adsReply({ error: "Could not load referrers. Check that the preview migration was applied." }, 500);
   }
@@ -36,6 +42,43 @@ export async function POST(request: Request) {
   const denied = authorize(request);
   if (denied) return denied;
   const body = await request.json().catch(() => null);
+  if (body?.action === "update_cashout_minimum") {
+    if (!Number.isSafeInteger(body.minimumCents) || body.minimumCents < 100 || body.minimumCents > 999999999) {
+      return adsReply({ error: "Set the minimum cash-out to at least $1.00." }, 400);
+    }
+    try {
+      const { data, error } = await adsDatabase().from("referral_cashout_settings")
+        .update({ minimum_cents: body.minimumCents, updated_at: new Date().toISOString() })
+        .eq("id", true).select("minimum_cents").single();
+      if (error) throw error;
+      return adsReply({ cashoutSettings: data });
+    } catch {
+      return adsReply({ error: "Could not update the global cash-out minimum." }, 500);
+    }
+  }
+  if (body?.action === "process_cashout") {
+    if (typeof body.cashoutId !== "string" || !uuidPattern.test(body.cashoutId) ||
+      !["paid", "reject"].includes(body.decision) ||
+      (body.paymentReference != null && typeof body.paymentReference !== "string") ||
+      (body.adminNote != null && typeof body.adminNote !== "string") ||
+      (body.affiliateNote != null && typeof body.affiliateNote !== "string")) {
+      return adsReply({ error: "Enter a valid cash-out update." }, 400);
+    }
+    try {
+      const { data, error } = await adsDatabase().rpc("process_referral_cashout", {
+        p_cashout_id: body.cashoutId,
+        p_action: body.decision,
+        p_payment_reference: body.paymentReference ?? null,
+        p_admin_note: body.adminNote ?? null,
+        p_affiliate_note: body.affiliateNote ?? null,
+      });
+      if (error?.code === "P0001") return adsReply({ error: error.message }, 400);
+      if (error) throw error;
+      return adsReply({ cashout: data });
+    } catch {
+      return adsReply({ error: "Could not update this cash-out. Reload the list and try again." }, 500);
+    }
+  }
   if (body?.action === "invite") {
     if (typeof body.referrerId !== "string" || !uuidPattern.test(body.referrerId)) {
       return adsReply({ error: "Choose a valid referrer." }, 400);
