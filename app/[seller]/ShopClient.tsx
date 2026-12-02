@@ -2806,7 +2806,7 @@ Total: $${savedTotal.toFixed(2)}`
                   disabled={isSubmitting || !promotion.ready || !checkoutAcknowledged}
                   className="rounded-full bg-[#A79B8E] px-3 py-3 text-sm font-bold text-white shadow-sm transition-all hover:bg-[#978D82] active:scale-95 disabled:opacity-50"
                 >
-                  {isSubmitting ? "Saving..." : "Place Order"}
+                  {isSubmitting ? "Saving..." : form.paymentMethod === "paypal_sandbox" ? "Continue to payment" : "Submit order"}
                 </button>
               </div>
             </div>
