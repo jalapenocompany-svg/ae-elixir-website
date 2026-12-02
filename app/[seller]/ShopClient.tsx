@@ -9,6 +9,7 @@ import AgeGate from "@/components/AgeGate";
 import StorefrontAds from "@/components/StorefrontAds";
 import { promotionSavingsLabel } from "@/lib/promotions";
 import { useCheckoutPromotion } from "@/lib/useCheckoutPromotion";
+import PayPalSandboxButtons from "@/components/PayPalSandboxButtons";
 
 type Product = {
   id: number;
@@ -228,6 +229,7 @@ export default function ShopClient({ seller, referredBy, referralCode }: { selle
   const [recentOrdersOpen, setRecentOrdersOpen] = useState(false);
   const [recentOrders, setRecentOrders] = useState<LocalOrder[]>([]);
   const [orderNotice, setOrderNotice] = useState("");
+  const [paypalSandboxOrder, setPaypalSandboxOrder] = useState<{ id: string; total: number } | null>(null);
   const [showEmailReminder, setShowEmailReminder] = useState(false);
   const [whatsAppUrl, setWhatsAppUrl] = useState("");
   const [orderNumber, setOrderNumber] = useState("");
@@ -349,7 +351,11 @@ export default function ShopClient({ seller, referredBy, referralCode }: { selle
       if (paymentError) {
         console.error("PAYMENT METHODS ERROR:", paymentError);
       } else {
-        setPaymentMethods(paymentData || []);
+        const methods = paymentData || [];
+        if (process.env.NEXT_PUBLIC_PAYPAL_SANDBOX_ENABLED === "true" && process.env.NEXT_PUBLIC_PAYPAL_SANDBOX_CLIENT_ID) {
+          methods.push({ id: "paypal-sandbox-preview", name: "paypal_sandbox", display_label: "PayPal (Sandbox)", enabled: true, account_value: null, instructions: null, theme_light: null, theme_border: null, theme_text: null, sort_order: 9999 });
+        }
+        setPaymentMethods(methods);
       }
     }
 
@@ -964,6 +970,22 @@ export default function ShopClient({ seller, referredBy, referralCode }: { selle
     setOrderNumber(shortOrderNumber);
     setSubmittedDiscount(savedPromoCode ? { code: savedPromoCode, amount: savedSavings, total: savedTotal, label: savingsLabel } : null);
     setSubmittedPaymentMethod(selectedPaymentMethod || null);
+
+    if (form.paymentMethod === "paypal_sandbox") {
+      saveOrderLocally({
+        id: data.id, orderNumber: shortOrderNumber, seller: validSellerCode || "AEELIXIR",
+        subtotal: savedSubtotal, promoCode: savedPromoCode, discountAmount: savedDiscountAmount,
+        shippingDiscountAmount: savedShippingDiscount, shippingPrice: savedShippingPrice,
+        shippingMethod: selectedShippingMethod?.display_label || "", total: savedTotal,
+        paymentMethod: "PayPal (Sandbox)", createdAt: new Date().toISOString(),
+        items: cart.map((item) => ({ ...item })),
+      });
+      setPaypalSandboxOrder({ id: data.id, total: savedTotal });
+      setOrderNotice("Your order is saved. Complete the PayPal sandbox checkout below to test the approval and confirmation flow.");
+      resetCheckoutAfterSuccessfulOrder();
+      setIsSubmitting(false);
+      return;
+    }
 
     const itemsText = cart
       .map(
@@ -2821,6 +2843,23 @@ Total: $${savedTotal.toFixed(2)}`
             <p className="mb-5 text-sm leading-6 text-[#6F655C]">
               {orderNotice}
             </p>
+
+            {paypalSandboxOrder && (
+              <div className="mb-5 rounded-2xl border border-[#E6E0D8] bg-[#FBFAF8] p-4 text-left">
+                <div className="flex items-center justify-between gap-3">
+                  <div>
+                    <p className="text-sm font-bold text-[#5F554C]">PayPal sandbox checkout</p>
+                    <p className="mt-1 text-sm text-[#6F655C]">Test total: <strong>${paypalSandboxOrder.total.toFixed(2)} USD</strong></p>
+                  </div>
+                  <span className="rounded-full bg-[#FFF3D8] px-3 py-1 text-xs font-bold text-[#805B12]">TEST MODE</span>
+                </div>
+                <PayPalSandboxButtons orderId={paypalSandboxOrder.id} onPaid={() => {
+                  setPaypalSandboxOrder(null);
+                  setOrderNotice("PayPal sandbox payment was captured and this test order is marked paid. No live funds were moved.");
+                }} />
+                <button type="button" className="mt-3 w-full text-sm font-semibold text-[#8F8276] underline" onClick={() => { setPaypalSandboxOrder(null); setOrderNotice("The test order remains pending. You can close this window; no payment was captured."); }}>Close without paying</button>
+              </div>
+            )}
 
             {showEmailReminder && (
               <div className="mb-5 rounded-2xl border border-[#E6BCB7] bg-[#FFF5F3] px-4 py-4 text-left shadow-sm">
