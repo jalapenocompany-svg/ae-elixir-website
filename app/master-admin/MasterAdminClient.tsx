@@ -2516,6 +2516,22 @@ export default function MasterAdminClient() {
         foundOrder = idMatch as Order | null;
       }
 
+      // Order cards show the first 8 UUID characters when no order_number was
+      // saved. Search the matching UUID range so that displayed fallback works too.
+      if (!foundOrder && /^[0-9A-F]{8}$/i.test(orderIdentifier)) {
+        const { data: prefixMatch, error: prefixError } = await supabase
+          .from("orders")
+          .select("*")
+          .gte("id", `${orderIdentifier}-0000-0000-0000-000000000000`)
+          .lte("id", `${orderIdentifier}-ffff-ffff-ffff-ffffffffffff`)
+          .order("created_at", { ascending: false })
+          .limit(1)
+          .maybeSingle();
+
+        if (prefixError) throw prefixError;
+        foundOrder = prefixMatch as Order | null;
+      }
+
       if (!foundOrder) {
         setSingleOrderError("No order found. Check the order number and try again.");
         return;
