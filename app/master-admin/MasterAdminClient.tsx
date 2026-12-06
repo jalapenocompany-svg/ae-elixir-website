@@ -566,6 +566,10 @@ export default function MasterAdminClient() {
   const [ordersHasMore, setOrdersHasMore] = useState(false);
   const [ordersLoading, setOrdersLoading] = useState(false);
   const [orderDetailsExporting, setOrderDetailsExporting] = useState(false);
+  const [singleOrderSearch, setSingleOrderSearch] = useState("");
+  const [singleOrderSnapshot, setSingleOrderSnapshot] = useState<Order | null>(null);
+  const [singleOrderLoading, setSingleOrderLoading] = useState(false);
+  const [singleOrderError, setSingleOrderError] = useState("");
   const [sellers, setSellers] = useState<Seller[]>([]);
   const [inventory, setInventory] = useState<InventoryItem[]>([]);
   const [productVariants, setProductVariants] = useState<ProductVariant[]>([]);
@@ -2293,6 +2297,68 @@ export default function MasterAdminClient() {
     ])
   );
 
+  const singleOrderBreakdown = useMemo(() => {
+    if (!singleOrderSnapshot) return null;
+
+    const items = singleOrderSnapshot.items || [];
+    const lineAmounts = items.map((item) => Number(
+      item.line_total ?? Number(item.price || 0) * Number(item.quantity || 0)
+    ));
+    const lineDiscounts = allocateOrderDiscount(
+      lineAmounts,
+      Number(singleOrderSnapshot.discount_amount || 0)
+    );
+    const lines = items.map((item, index) => {
+      const quantity = Number(item.quantity || 0);
+      const grossSales = lineAmounts[index] || 0;
+      const discount = lineDiscounts[index] || 0;
+      const netSales = Math.max(0, grossSales - discount);
+      const cost = item.total_cost_at_sale != null
+        ? Number(item.total_cost_at_sale)
+        : item.cost_per_unit_at_sale != null
+          ? Number(item.cost_per_unit_at_sale) * quantity
+          : null;
+
+      return {
+        productCode: item.product_code || "",
+        productName: item.name,
+        quantity,
+        unitPrice: Number(item.price || 0),
+        grossSales,
+        discount,
+        netSales,
+        cost,
+        profit: cost == null ? null : netSales - cost,
+      };
+    });
+
+    const productSubtotal = singleOrderSnapshot.subtotal == null
+      ? lineAmounts.reduce((sum, amount) => sum + amount, 0)
+      : Number(singleOrderSnapshot.subtotal || 0);
+    const productDiscount = Number(singleOrderSnapshot.discount_amount || 0);
+    const netProductSales = lines.reduce((sum, line) => sum + line.netSales, 0);
+    const hasCompleteCostSnapshot = lines.length > 0 && lines.every((line) => line.cost != null);
+    const productCost = hasCompleteCostSnapshot
+      ? lines.reduce((sum, line) => sum + Number(line.cost || 0), 0)
+      : null;
+    const shippingFee = Number(singleOrderSnapshot.shipping_price || 0);
+    const shippingDiscount = Number(singleOrderSnapshot.shipping_discount_amount || 0);
+
+    return {
+      lines,
+      productSubtotal,
+      productDiscount,
+      netProductSales,
+      shippingFee,
+      shippingDiscount,
+      shippingCharged: Math.max(0, shippingFee - shippingDiscount),
+      orderTotal: Number(singleOrderSnapshot.total || 0),
+      productCost,
+      grossProductProfit: productCost == null ? null : netProductSales - productCost,
+      hasCompleteCostSnapshot,
+    };
+  }, [singleOrderSnapshot]);
+
   const salesMap = new Map<
     string,
     {
@@ -2412,6 +2478,115 @@ export default function MasterAdminClient() {
     });
 
     downloadReportCsv("sales-performance", headers, rows);
+  }
+
+  async function findSingleOrderSnapshot() {
+    const orderIdentifier = singleOrderSearch.trim().replace(/^#/, "").toUpperCase();
+    if (!/^[A-Z0-9-]{4,40}$/.test(orderIdentifier)) {
+      setSingleOrderError("Enter a valid order number or full order ID.");
+      setSingleOrderSnapshot(null);
+      return;
+    }
+
+    setSingleOrderLoading(true);
+    setSingleOrderError("");
+    setSingleOrderSnapshot(null);
+
+    try {
+      const { data: numberMatch, error: numberError } = await supabase
+        .from("orders")
+        .select("*")
+        .eq("order_number", orderIdentifier)
+        .limit(1)
+        .maybeSingle();
+
+      if (numberError) throw numberError;
+
+      let foundOrder = numberMatch as Order | null;
+      const isFullOrderId = /^[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}$/i.test(orderIdentifier);
+
+      if (!foundOrder && isFullOrderId) {
+        const { data: idMatch, error: idError } = await supabase
+          .from("orders")
+          .select("*")
+          .eq("id", orderIdentifier)
+          .maybeSingle();
+
+        if (idError) throw idError;
+        foundOrder = idMatch as Order | null;
+      }
+
+      if (!foundOrder) {
+        setSingleOrderError("No order found. Check the order number and try again.");
+        return;
+      }
+
+      setSingleOrderSnapshot(foundOrder);
+    } catch (error) {
+      setSingleOrderError(error instanceof Error ? error.message : "Could not load that order.");
+    } finally {
+      setSingleOrderLoading(false);
+    }
+  }
+
+  function exportSingleOrderSnapshotCsv() {
+    if (!singleOrderSnapshot || !singleOrderBreakdown) return;
+
+    const orderNumber = singleOrderSnapshot.order_number || singleOrderSnapshot.id.slice(0, 8).toUpperCase();
+    const costLabel = singleOrderBreakdown.hasCompleteCostSnapshot
+      ? formatCurrency(Number(singleOrderBreakdown.productCost))
+      : "Unavailable — cost-at-sale data is incomplete";
+    const profitLabel = singleOrderBreakdown.grossProductProfit == null
+      ? "Unavailable — cost-at-sale data is incomplete"
+      : formatCurrency(singleOrderBreakdown.grossProductProfit);
+    const date = new Date(singleOrderSnapshot.created_at);
+    const summaryRows: (string | number)[][] = [
+      ["Order Number", orderNumber],
+      ["Order Date", Number.isNaN(date.getTime()) ? singleOrderSnapshot.created_at : date.toISOString()],
+      ["Payment Status", singleOrderSnapshot.payment_status || "pending"],
+      ["Order Status", singleOrderSnapshot.order_status || "pending"],
+      ["Customer Name", singleOrderSnapshot.customer_name],
+      ["Customer Email", singleOrderSnapshot.customer_email],
+      ["Customer Phone", singleOrderSnapshot.customer_phone],
+      ["Shipping Address", singleOrderSnapshot.customer_address],
+      ["Product Subtotal Before Discount", singleOrderBreakdown.productSubtotal.toFixed(2)],
+      ["Product Discount", singleOrderBreakdown.productDiscount.toFixed(2)],
+      ["Net Product Sales", singleOrderBreakdown.netProductSales.toFixed(2)],
+      ["Shipping Fee Before Discount", singleOrderBreakdown.shippingFee.toFixed(2)],
+      ["Shipping Discount", singleOrderBreakdown.shippingDiscount.toFixed(2)],
+      ["Shipping Charged", singleOrderBreakdown.shippingCharged.toFixed(2)],
+      ["Order Total", singleOrderBreakdown.orderTotal.toFixed(2)],
+      ["Product Cost at Sale", costLabel],
+      ["Gross Product Profit at Sale", profitLabel],
+      ["Profit Definition", "Net product sales minus saved product cost at sale; excludes shipping and other business expenses."],
+    ];
+    const headers = [
+      "Line",
+      "Product",
+      "Product Code",
+      "Quantity",
+      "Unit Price",
+      "Product Amount Before Discount",
+      "Allocated Product Discount",
+      "Net Product Sales",
+      "Product Cost at Sale",
+      "Gross Product Profit at Sale",
+    ];
+    const rows = singleOrderBreakdown.lines.map((line, index) => [
+      index + 1,
+      line.productName,
+      line.productCode,
+      line.quantity,
+      line.unitPrice.toFixed(2),
+      line.grossSales.toFixed(2),
+      line.discount.toFixed(2),
+      line.netSales.toFixed(2),
+      line.cost == null ? "" : line.cost.toFixed(2),
+      line.profit == null ? "" : line.profit.toFixed(2),
+    ]);
+
+    const safeOrderNumber = orderNumber.replace(/[^a-z0-9_-]/gi, "-");
+    downloadReportCsv(`single-order-${safeOrderNumber}`, headers, rows, summaryRows);
   }
 
   async function exportOrderDetailsCsv() {
@@ -3638,6 +3813,160 @@ export default function MasterAdminClient() {
                       </span>
                     </div>
                   </div>
+                </div>
+
+                <div className="rounded-[24px] border border-[#E6E0D8] bg-white p-5 shadow-sm">
+                  <div className="flex flex-col gap-2">
+                    <p className="text-xs font-bold uppercase tracking-wide text-[#A79B8E]">
+                      Order Lookup
+                    </p>
+                    <h3 className="text-lg font-bold text-[#5F554C]">Single Order Snapshot</h3>
+                    <p className="text-sm leading-6 text-[#6F655C]">
+                      Enter an order number to view its customer details, discounts, shipping,
+                      product cost, and gross product profit.
+                    </p>
+                  </div>
+
+                  <form
+                    className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-[minmax(0,1fr)_auto]"
+                    onSubmit={(event) => {
+                      event.preventDefault();
+                      void findSingleOrderSnapshot();
+                    }}
+                  >
+                    <input
+                      type="text"
+                      value={singleOrderSearch}
+                      onChange={(event) => setSingleOrderSearch(event.target.value)}
+                      placeholder="Order number, e.g. AA7139E0"
+                      aria-label="Order number"
+                      autoComplete="off"
+                      className="min-w-0 rounded-2xl border border-[#D8D1C8] bg-white px-4 py-3 text-sm font-semibold text-[#5F554C] outline-none placeholder:font-normal placeholder:text-[#A79B8E] focus:border-[#A79B8E] focus:ring-2 focus:ring-[#A79B8E]/20"
+                    />
+                    <button
+                      type="submit"
+                      disabled={singleOrderLoading || !singleOrderSearch.trim()}
+                      className="rounded-full bg-[#A79B8E] px-6 py-3 text-sm font-bold text-white shadow-sm transition-all hover:bg-[#978D82] active:scale-95 disabled:cursor-wait disabled:opacity-60"
+                    >
+                      {singleOrderLoading ? "Searching…" : "Find order"}
+                    </button>
+                  </form>
+
+                  {singleOrderError && (
+                    <p role="alert" className="mt-3 rounded-xl bg-red-50 px-4 py-3 text-sm font-semibold text-red-700">
+                      {singleOrderError}
+                    </p>
+                  )}
+
+                  {singleOrderSnapshot && singleOrderBreakdown && (
+                    <div className="mt-5 space-y-5 border-t border-[#EEE8E1] pt-5">
+                      <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
+                        <div>
+                          <p className="text-xs font-bold uppercase tracking-wide text-[#9A9188]">
+                            Order #{singleOrderSnapshot.order_number || singleOrderSnapshot.id.slice(0, 8).toUpperCase()}
+                          </p>
+                          <h4 className="mt-1 text-lg font-bold text-[#5F554C]">
+                            {singleOrderSnapshot.customer_name || "Customer"}
+                          </h4>
+                          <p className="mt-1 break-all text-sm text-[#6F655C]">
+                            {singleOrderSnapshot.customer_email}
+                            {singleOrderSnapshot.customer_phone ? ` · ${singleOrderSnapshot.customer_phone}` : ""}
+                          </p>
+                          <p className="mt-2 text-sm text-[#6F655C]">
+                            {new Intl.DateTimeFormat("en-US", {
+                              dateStyle: "medium",
+                              timeStyle: "short",
+                              timeZone: "America/New_York",
+                            }).format(new Date(singleOrderSnapshot.created_at))} ET
+                          </p>
+                        </div>
+                        <div className="flex flex-wrap gap-2 text-xs font-bold">
+                          <span className="rounded-full bg-[#F4F1ED] px-3 py-1.5 text-[#6F655C]">
+                            Payment: {singleOrderSnapshot.payment_status || "pending"}
+                          </span>
+                          <span className="rounded-full bg-[#F4F1ED] px-3 py-1.5 text-[#6F655C]">
+                            Order: {singleOrderSnapshot.order_status || "pending"}
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="rounded-2xl border border-[#EEE8E1] bg-[#FBFAF8] p-4">
+                        <p className="text-xs font-bold uppercase tracking-wide text-[#9A9188]">Shipping address</p>
+                        <p className="mt-1 text-sm leading-6 text-[#5F554C]">{singleOrderSnapshot.customer_address || "Not provided"}</p>
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+                        {[
+                          ["Product subtotal", formatCurrency(singleOrderBreakdown.productSubtotal)],
+                          ["Product discount", `−${formatCurrency(singleOrderBreakdown.productDiscount)}`],
+                          ["Net product sales", formatCurrency(singleOrderBreakdown.netProductSales)],
+                          ["Shipping charged", formatCurrency(singleOrderBreakdown.shippingCharged)],
+                          ["Order total", formatCurrency(singleOrderBreakdown.orderTotal)],
+                          ["Product cost at sale", singleOrderBreakdown.productCost == null ? "Unavailable" : formatCurrency(singleOrderBreakdown.productCost)],
+                          ["Gross product profit", singleOrderBreakdown.grossProductProfit == null ? "Unavailable" : formatCurrency(singleOrderBreakdown.grossProductProfit)],
+                        ].map(([label, value]) => (
+                          <div key={label} className="rounded-2xl border border-[#EEE8E1] bg-white p-3">
+                            <p className="text-xs font-semibold text-[#8F8276]">{label}</p>
+                            <p className={`mt-1 text-base font-bold ${label === "Gross product profit" && singleOrderBreakdown.grossProductProfit != null ? "text-green-700" : "text-[#5F554C]"}`}>
+                              {value}
+                            </p>
+                            {label === "Shipping charged" && singleOrderBreakdown.shippingDiscount > 0 && (
+                              <p className="mt-1 text-xs text-[#8F8276]">Before discount {formatCurrency(singleOrderBreakdown.shippingFee)} · discount {formatCurrency(singleOrderBreakdown.shippingDiscount)}</p>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+
+                      <div>
+                        <div className="mb-3 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+                          <h4 className="font-bold text-[#5F554C]">Product breakdown</h4>
+                          <button
+                            type="button"
+                            onClick={exportSingleOrderSnapshotCsv}
+                            className="rounded-full border border-[#D8D1C8] bg-white px-4 py-2.5 text-sm font-bold text-[#7F756B] shadow-sm transition-all hover:bg-[#F8F5F1] active:scale-95"
+                          >
+                            Export this order CSV
+                          </button>
+                        </div>
+                        <div className="overflow-x-auto rounded-2xl border border-[#E6E0D8]">
+                          <table className="w-full min-w-[850px] text-left text-sm">
+                            <thead className="bg-[#F8F5F1] text-xs uppercase tracking-wide text-[#7F756B]">
+                              <tr>
+                                <th className="px-4 py-3">Product</th>
+                                <th className="px-4 py-3">Code</th>
+                                <th className="px-4 py-3 text-right">Qty</th>
+                                <th className="px-4 py-3 text-right">Amount</th>
+                                <th className="px-4 py-3 text-right">Discount</th>
+                                <th className="px-4 py-3 text-right">Net sales</th>
+                                <th className="px-4 py-3 text-right">Cost</th>
+                                <th className="px-4 py-3 text-right">Profit</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-[#EEE8E1] text-[#5F554C]">
+                              {singleOrderBreakdown.lines.map((line, index) => (
+                                <tr key={`${line.productCode}-${index}`}>
+                                  <td className="px-4 py-3 font-semibold">{line.productName}</td>
+                                  <td className="px-4 py-3 text-xs text-[#8F8276]">{line.productCode || "—"}</td>
+                                  <td className="px-4 py-3 text-right">{line.quantity}</td>
+                                  <td className="px-4 py-3 text-right">{formatCurrency(line.grossSales)}</td>
+                                  <td className="px-4 py-3 text-right">{formatCurrency(line.discount)}</td>
+                                  <td className="px-4 py-3 text-right font-semibold">{formatCurrency(line.netSales)}</td>
+                                  <td className="px-4 py-3 text-right">{line.cost == null ? "—" : formatCurrency(line.cost)}</td>
+                                  <td className={`px-4 py-3 text-right font-bold ${line.profit == null ? "text-[#8F8276]" : line.profit >= 0 ? "text-green-700" : "text-red-600"}`}>
+                                    {line.profit == null ? "—" : formatCurrency(line.profit)}
+                                  </td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                        <p className="mt-2 text-xs leading-5 text-[#8F8276]">
+                          Product discount is allocated proportionally across items. Gross product profit is net product sales minus saved product cost at sale; it excludes shipping and other operating expenses.
+                          {!singleOrderBreakdown.hasCompleteCostSnapshot && " Cost and profit are unavailable because this order does not have a complete cost-at-sale snapshot."}
+                        </p>
+                      </div>
+                    </div>
+                  )}
                 </div>
 
                 <div className="grid grid-cols-2 gap-3 lg:grid-cols-5">
