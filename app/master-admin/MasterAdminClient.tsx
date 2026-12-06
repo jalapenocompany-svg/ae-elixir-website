@@ -2418,19 +2418,36 @@ export default function MasterAdminClient() {
     setOrderDetailsExporting(true);
 
     try {
+      if (salesPeriod === "custom" && !salesMonth) {
+        throw new Error("Select a month before exporting the order report.");
+      }
+
+      if (selectedSalesRange && (
+        !Number.isFinite(selectedSalesRange.start.getTime()) ||
+        !Number.isFinite(selectedSalesRange.end.getTime())
+      )) {
+        throw new Error("The selected reporting period is not valid.");
+      }
+
       const pageSize = 1000;
       const exportOrders: Order[] = [];
       let page = 0;
 
-      // Fetch in pages so the export isn't limited to the rows currently shown
-      // in the admin table or the dashboard's report preview.
+      // Keep this export in sync with the date range selected for Sales Performance.
       while (true) {
         const from = page * pageSize;
-        const { data, error } = await supabase
+        let query = supabase
           .from("orders")
           .select("*")
-          .order("created_at", { ascending: false })
-          .range(from, from + pageSize - 1);
+          .order("created_at", { ascending: false });
+
+        if (selectedSalesRange) {
+          query = query
+            .gte("created_at", selectedSalesRange.start.toISOString())
+            .lt("created_at", selectedSalesRange.end.toISOString());
+        }
+
+        const { data, error } = await query.range(from, from + pageSize - 1);
 
         if (error) throw error;
 
@@ -2440,10 +2457,55 @@ export default function MasterAdminClient() {
         page += 1;
       }
 
-      if (exportOrders.length === 0) {
-        alert("No orders are available to export.");
-        return;
-      }
+      const eligibleOrders = exportOrders.filter(orderCountsForSales);
+      const totalSales = eligibleOrders.reduce((sum, order) => sum + Number(order.total || 0), 0);
+      const totalDiscounts = eligibleOrders.reduce((sum, order) => sum + orderPromoSavings(order), 0);
+      const orderCosts = new Map<string, { cost: number; complete: boolean }>();
+
+      const productCostAtSale = (order: Order) => {
+        const items = order.items || [];
+        const hasCompleteSnapshot = items.length > 0 && items.every((item) =>
+          item.total_cost_at_sale != null || item.cost_per_unit_at_sale != null
+        );
+        const cost = items.reduce((sum, item) => sum + Number(
+          item.total_cost_at_sale ??
+          (item.cost_per_unit_at_sale == null
+            ? 0
+            : Number(item.cost_per_unit_at_sale) * Number(item.quantity || 0))
+        ), 0);
+
+        return { cost, complete: hasCompleteSnapshot };
+      };
+
+      for (const order of exportOrders) orderCosts.set(order.id, productCostAtSale(order));
+
+      const eligibleOrdersWithCost = eligibleOrders.filter((order) => orderCosts.get(order.id)?.complete);
+      const totalProductCost = eligibleOrdersWithCost.reduce(
+        (sum, order) => sum + Number(orderCosts.get(order.id)?.cost || 0),
+        0
+      );
+      const formatReportDate = (date: Date) => new Intl.DateTimeFormat("en-US", {
+        timeZone: "America/New_York",
+        month: "short",
+        day: "numeric",
+        year: "numeric",
+      }).format(date);
+      const selectedDateLabel = selectedSalesRange
+        ? `${formatReportDate(selectedSalesRange.start)} – ${formatReportDate(new Date(selectedSalesRange.end.getTime() - 1))} (ET)`
+        : "All time";
+
+      const summaryRows: (string | number)[][] = [
+        ["Report", "Order & Customer Details"],
+        ["Selected Date Range", selectedDateLabel],
+        ["Orders in Date Range", exportOrders.length],
+        ["Paid, Non-Cancelled Orders", eligibleOrders.length],
+        ["Total Paid Order Amount", totalSales.toFixed(2)],
+        ["Average Paid Order Amount", eligibleOrders.length ? (totalSales / eligibleOrders.length).toFixed(2) : "0.00"],
+        ["Total Discounts on Paid Orders", totalDiscounts.toFixed(2)],
+        ["Average Discount per Paid Order", eligibleOrders.length ? (totalDiscounts / eligibleOrders.length).toFixed(2) : "0.00"],
+        ["Product Cost Total (orders with cost snapshots)", totalProductCost.toFixed(2)],
+        ["Paid Orders with Cost Snapshots", eligibleOrdersWithCost.length],
+      ];
 
       const headers = [
         "Order Date",
@@ -2469,6 +2531,8 @@ export default function MasterAdminClient() {
         "Shipping Discount",
         "Shipping Charged",
         "Order Total",
+        "Product Cost at Sale",
+        "Gross Product Profit at Sale",
         "Promo Code",
       ];
 
@@ -2487,6 +2551,8 @@ export default function MasterAdminClient() {
         const items = (order.items || [])
           .map((item) => `${item.quantity}x ${item.name}`)
           .join(" | ");
+        const costSnapshot = orderCosts.get(order.id);
+        const netProductSubtotal = Math.max(0, productSubtotal - productDiscount);
 
         return [
           Number.isNaN(orderDate.getTime()) ? order.created_at : orderDate.toISOString(),
@@ -2518,11 +2584,13 @@ export default function MasterAdminClient() {
           shippingDiscount.toFixed(2),
           Math.max(0, shippingFee - shippingDiscount).toFixed(2),
           Number(order.total || 0).toFixed(2),
+          costSnapshot?.complete ? costSnapshot.cost.toFixed(2) : "",
+          costSnapshot?.complete ? (netProductSubtotal - costSnapshot.cost).toFixed(2) : "",
           order.promo_code || "",
         ];
       });
 
-      downloadReportCsv("order-customer-details", headers, rows);
+      downloadReportCsv("order-customer-details", headers, rows, summaryRows);
     } catch (error) {
       alert(error instanceof Error ? error.message : "Could not export order details.");
     } finally {
@@ -2542,8 +2610,16 @@ export default function MasterAdminClient() {
     downloadReportCsv("promo-discounts", ["Order", "Order Date", "Promo Code", "Total Discount", "Merchandise Discount", "Shipping Discount"], rows);
   }
 
-  function downloadReportCsv(report: string, headers: string[], rows: (string | number)[][]) {
-    const csvContent = [headers, ...rows]
+  function downloadReportCsv(
+    report: string,
+    headers: string[],
+    rows: (string | number)[][],
+    summaryRows: (string | number)[][] = []
+  ) {
+    const csvRows: (string | number)[][] = summaryRows.length
+      ? [["Report Summary", ""], ...summaryRows, [], headers, ...rows]
+      : [headers, ...rows];
+    const csvContent = csvRows
       .map((row) =>
         row.map((value) => `"${String(value).replace(/"/g, '""')}"`).join(",")
       )
@@ -3510,13 +3586,25 @@ export default function MasterAdminClient() {
                       </p>
                     </div>
 
-                    <button
-                      type="button"
-                      onClick={exportSalesPerformanceCsv}
-                      className="rounded-full bg-[#A79B8E] px-5 py-3 text-sm font-bold text-white shadow-sm transition-all hover:bg-[#978D82] active:scale-95"
-                    >
-                      Export Sales CSV
-                    </button>
+                    <div className="grid w-full gap-2 sm:w-auto sm:min-w-[210px]">
+                      <button
+                        type="button"
+                        onClick={exportSalesPerformanceCsv}
+                        title="Export the product-level sales summary for the selected date range."
+                        className="rounded-full bg-[#A79B8E] px-5 py-3 text-sm font-bold text-white shadow-sm transition-all hover:bg-[#978D82] active:scale-95"
+                      >
+                        Export Sales CSV
+                      </button>
+                      <button
+                        type="button"
+                        onClick={exportOrderDetailsCsv}
+                        disabled={orderDetailsExporting}
+                        title="Export customer and order details for the selected date range, including an order summary and saved product costs."
+                        className="rounded-full border border-[#D8D1C8] bg-white px-5 py-3 text-sm font-bold text-[#7F756B] shadow-sm transition-all hover:bg-[#F8F5F1] active:scale-95 disabled:cursor-wait disabled:opacity-60"
+                      >
+                        {orderDetailsExporting ? "Preparing order report…" : "Export Order Details CSV"}
+                      </button>
+                    </div>
                   </div>
 
                   <div className="mt-5 grid grid-cols-1 gap-3 sm:grid-cols-3">
@@ -3549,33 +3637,6 @@ export default function MasterAdminClient() {
                         {salesSummary.ordersCount}
                       </span>
                     </div>
-                  </div>
-                </div>
-
-                <div className="rounded-[24px] border border-[#E6E0D8] bg-white p-5 shadow-sm">
-                  <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
-                    <div>
-                      <p className="text-xs font-bold uppercase tracking-wide text-[#A79B8E]">
-                        Order Reporting
-                      </p>
-                      <h3 className="mt-1 text-lg font-bold text-[#5F554C]">
-                        Order &amp; Customer Details
-                      </h3>
-                      <p className="mt-2 max-w-3xl text-sm leading-6 text-[#6F655C]">
-                        One row per order with customer contact and shipping details, item list,
-                        order statuses, product subtotal, shipping, discounts, and order total.
-                        Use Customer Email and Order Month to summarize customer spend; Sales Eligible
-                        identifies paid, non-cancelled orders for sales averages.
-                      </p>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={exportOrderDetailsCsv}
-                      disabled={orderDetailsExporting}
-                      className="w-full shrink-0 rounded-full border border-[#D8D1C8] bg-[#F8F5F1] px-5 py-3 text-sm font-bold text-[#7F756B] shadow-sm transition-all hover:bg-[#EFE8E1] active:scale-95 disabled:cursor-wait disabled:opacity-60 sm:w-auto"
-                    >
-                      {orderDetailsExporting ? "Preparing report…" : "Export Order Details CSV"}
-                    </button>
                   </div>
                 </div>
 
