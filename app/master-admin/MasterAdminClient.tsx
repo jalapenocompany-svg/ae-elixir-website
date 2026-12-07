@@ -2885,6 +2885,8 @@ export default function MasterAdminClient() {
       "Zipcode",
       "Country",
       "Order ID",
+      "Product Sales",
+      "S&H",
       "Order Items",
       "Pounds",
       "Length",
@@ -2913,6 +2915,11 @@ export default function MasterAdminClient() {
         parsedAddress.zip,
         "US",
         orderNumber,
+        Math.max(0, Number(order.subtotal ?? (order.items || []).reduce(
+          (sum, item) => sum + Number(item.line_total ?? Number(item.price || 0) * Number(item.quantity || 0)),
+          0
+        )) - Number(order.discount_amount || 0)).toFixed(2),
+        Math.max(0, Number(order.shipping_price || 0) - Number(order.shipping_discount_amount || 0)).toFixed(2),
         itemsSummary,
         "",
         "",
